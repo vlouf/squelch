@@ -1,212 +1,91 @@
 # Squelch
 
-Meeting transcription tool with live transcription and AI-powered summaries.
+Local meeting transcription. Squelch listens to your microphone and to what
+your computer plays (the call), transcribes both live with a streaming speech
+model, and shows the transcript in a browser tab where you can correct it,
+take notes and ask questions about the meeting. Everything runs on your
+machine by default.
 
-## Features
+> v2 is a rewrite. The terminal UI of v1 is gone; see `docs/ARCHITECTURE.md`.
 
-- 🎤 **Live audio capture** from system audio (Windows WASAPI, Linux PipeWire)
-- 📝 **Real-time transcription** using faster-whisper
-- 🔄 **Dual-pass transcription** — fast model for low latency, better model for accuracy
-- 🤖 **AI-powered Q&A** during meetings (local via Ollama, or cloud via OpenAI/Claude/Gemini)
-- 📋 **Automatic summary generation** with key themes and action items
-- 📄 **Markdown export** with collapsible full transcript
-- ⚙️ **Options menu** — change settings without editing config files
-- 🎨 **Theming** — multiple built-in themes via command palette
-- 💾 **Persistent config** — settings saved automatically
-- 💻 **Terminal UI** using Textual
+## What it does
 
-## Screenshots
+- **Both sides of the call**: your mic is labelled **Me**, system audio **Them**.
+- **Live text within about a second**: NVIDIA Nemotron streaming models (INT8,
+  CPU) through sherpa-onnx. English, or French for French meetings.
+- **Edit in place**: click any line to correct it. Edits are kept, marked,
+  and never overwritten.
+- **Saved as you go**: SQLite plus the audio of each meeting (Ogg/Opus), so a
+  crash loses at most the line being spoken.
+- **Ask about the meeting**: questions go to a local LLM (Ollama) by default;
+  cloud models are an explicit per-meeting opt-in.
+- **Markdown export** when you stop: notes, questions and the transcript.
 
-```
-┌─ Squelch ─────────────────────────────── Recording 🔴 ─┐
-│ Transcript                              │ Event Log   │
-│                                         │             │
-│ [00:01] To build a textual app, you     │ 20:11:02    │
-│ need to define a class that inherits... │ FAST 6.1s   │
-│                                         │             │
-│ [00:07] ✓ The Widgets module is where   │ 20:11:08    │
-│ you find a rich set of widgets...       │ SLOW 60.0s  │
-│                                         │             │
-├─────────────────────────────────────────┤             │
-│ 🤖 Response                             │             │
-│ Q: What are the main topics?            │             │
-│ A: The discussion covers building       │             │
-│    Textual apps and widget modules...   │             │
-├─────────────────────────────────────────┴─────────────┤
-│ 💬 Ask about the transcript...                        │
-├───────────────────────────────────────────────────────┤
-│ f5 Start/Stop  f10 End & Generate  f2 Options  q Quit │
-└───────────────────────────────────────────────────────┘
-```
+## Platforms
 
-## Platform Support
+| Platform | Capture | Notes |
+| --- | --- | --- |
+| Windows 10/11 | WASAPI (PyAudioWPatch): loopback + mic | |
+| Linux | PipeWire/PulseAudio via `parec` | needs `pulseaudio-utils` (`sudo dnf install pulseaudio-utils`) |
+| macOS | not yet | |
 
-| Platform | Status | Notes |
-|----------|--------|-------|
-| Windows | ✅ Supported | WASAPI loopback |
-| Linux | ✅ Supported | Requires PipeWire |
-| macOS | ❌ Not yet | Contributions welcome! |
+## Install
 
-## Installation
-
-### Prerequisites
-
-**Python 3.11+** is required.
-
-**Windows** — No additional setup needed.
-
-**Linux** — Install PipeWire:
-```bash
-# Debian/Ubuntu
-sudo apt install pipewire pipewire-pulse
-
-# Fedora
-sudo dnf install pipewire pipewire-pulseaudio
-```
-
-### Install Squelch
+Python 3.11+.
 
 ```bash
-# Clone the repository
 git clone https://github.com/vlouf/squelch.git
 cd squelch
-
-# Create virtual environment
-python -m venv venv
-source venv/bin/activate  # Linux
-venv\Scripts\activate     # Windows
-
-# Install
-pip install -e .
-
-# Optional: install cloud LLM support
-pip install -e ".[cloud]"
+uv venv && uv pip install -e ".[dev]"     # or: python -m venv .venv && pip install -e ".[dev]"
 ```
 
-### LLM Setup (Optional)
+Optional: `pip install -e ".[cloud]"` for cloud LLMs (LiteLLM), and
+[Ollama](https://ollama.com) with a model (`ollama pull llama3.1:8b`) for local Q&A.
 
-For AI-powered Q&A and summaries, you need an LLM provider:
-
-**Option A: Ollama (Local, Free)**
-```bash
-# Install from https://ollama.ai, then:
-ollama pull llama3.1:8b
-ollama serve
-```
-
-**Option B: Cloud Providers**
-
-Install cloud support and set your API key:
-```bash
-pip install -e ".[cloud]"
-
-# Then set ONE of these:
-export OPENAI_API_KEY=sk-...
-export ANTHROPIC_API_KEY=sk-ant-...
-export GEMINI_API_KEY=...
-```
-
-## Usage
-
-### Launch
+## Run
 
 ```bash
 squelch
 ```
 
-### Keybindings
+This starts a local server on `127.0.0.1:8765` and opens the page. The URL
+carries a per-launch access token; if you close the tab, use the link printed
+in the terminal. The first meeting downloads the speech model (about 460 MB for
+English, once).
 
-| Key | Action |
-|-----|--------|
-| **F5** | Start/Stop recording |
-| **F10** | End meeting & generate summary |
-| **F3** | Toggle response panel |
-| **F2** | Options menu |
-| **F1** | Help |
-| **Ctrl+P** | Command palette |
-| **Q** | Quit |
+Other commands:
 
-### Workflow
-
-1. **F5** — Start recording (captures system audio)
-2. Watch the live transcript appear
-3. Type questions in the input box for AI responses
-4. **F10** — End meeting, generate summary, export to Markdown
-5. Review the exported file (opens automatically)
-
-### Options (F2)
-
-Configure without editing files:
-
-- **Theme** — Dark/light mode
-- **Audio device** — Select loopback source
-- **Whisper models** — Choose speed vs accuracy tradeoff
-- **Language** — Set transcription language
-- **LLM provider** — Ollama (local) or Cloud
-- **Output directory** — Where to save meeting notes
-
-Settings persist between sessions.
-
-### Command Palette (Ctrl+P)
-
-Quick access to themes and commands. Type to search:
-- `theme` — Browse all themes (nord, gruvbox, dracula, etc.)
-- `toggle` — Recording, response panel, dark mode
-- `options` — Open settings
-
-### Output
-
-Meeting notes are saved as Markdown:
-```
-~/Documents/Squelch/2025-12-22_1430_meeting.md
+```bash
+squelch --devices                                 # list microphones and outputs
+squelch --source-file podcast.mp4                 # dev: play a file as "Them"
+squelch --source-file a.mp4 --mic-file b.wav      # dev: simulate both sides
+python bench/nemotron_transcribe.py file.mp4      # phase 0 benchmark script
+pytest                                            # tests
 ```
 
-Each file includes:
-- Duration and word count
-- AI-generated summary
-- Key themes and action items
-- Full transcript (collapsible)
+## Settings and data
 
-## Configuration
+Settings are on the page (Settings), stored in
+`%APPDATA%\Squelch\config.toml` on Windows or `~/.config/squelch/config.toml`
+on Linux. Meetings, audio, exports and models live in `~/Documents/Squelch`.
 
-Settings are stored in:
-- **Windows**: `%APPDATA%\Squelch\config.toml`
-- **Linux**: `~/.config/squelch/config.toml`
+| Setting | Default | |
+| --- | --- | --- |
+| Latency | 560 ms chunks | 160 ms is faster and slightly less accurate |
+| Pause that ends a line | 1.0 s | |
+| Capture mic / system | on / on | a headset avoids the mic picking up the call |
+| LLM | Ollama, first local model | |
 
-You can edit this file directly or use the Options menu (F2).
+## Security
 
-## GPU Acceleration (Optional)
-
-For faster transcription, install CUDA:
-
-1. Install [CUDA Toolkit](https://developer.nvidia.com/cuda-toolkit)
-2. Install [cuDNN](https://developer.nvidia.com/cudnn)
-3. Squelch will automatically use GPU when available
-
-## Troubleshooting
-
-**No audio being captured?**
-- Check Options (F2) → Audio Device
-- Make sure audio is playing through the selected device
-
-**Ollama not detected?**
-- Run `ollama serve` in a terminal
-- Check that a model is pulled: `ollama list`
-
-**Transcription is slow?**
-- Use smaller Whisper models in Options
-- Enable GPU acceleration (see above)
-
-**Cloud LLM not working?**
-- Verify API key is set: `echo $OPENAI_API_KEY`
-- Check the model name is correct
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and guidelines.
+The server only listens on 127.0.0.1. Every API call and the WebSocket need
+the per-launch token and must come from the page's own origin, so other
+websites open in your browser cannot read your meetings.
 
 ## Acknowledgments
 
-Built with [faster-whisper](https://github.com/guillaumekln/faster-whisper), [Textual](https://textual.textualize.io/), and [Ollama](https://ollama.ai).
+Built with [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx), NVIDIA
+Nemotron speech models, [FastAPI](https://fastapi.tiangolo.com),
+[PyAV](https://pyav.org) and [Ollama](https://ollama.com).
 
 Developed with the assistance of Claude (Anthropic).

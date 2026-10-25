@@ -1,203 +1,154 @@
 """
-Squelch configuration with TOML persistence.
+Squelch configuration, persisted as TOML.
+
+Locations:
+  Windows: %APPDATA%\\Squelch\\config.toml
+  Linux:   ~/.config/squelch/config.toml   (or $XDG_CONFIG_HOME)
+
+Data (database, audio, exports) lives under [paths].data_dir, by default
+~/Documents/Squelch.
 """
 
-from dataclasses import dataclass, field
-from pathlib import Path
+from __future__ import annotations
+
+import os
 import sys
 import tomllib
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
 
 
-# Platform-specific config directory
-def get_config_dir() -> Path:
-    """Get platform-appropriate config directory."""
+def config_dir() -> Path:
     if sys.platform == "win32":
-        # Windows: %APPDATA%/Squelch
-        base = Path.home() / "AppData" / "Roaming"
+        base = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming")) / "Squelch"
     else:
-        # Linux/macOS: ~/.config/squelch
-        base = Path.home() / ".config"
-
-    config_dir = base / "squelch"
-    config_dir.mkdir(parents=True, exist_ok=True)
-    return config_dir
+        base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "squelch"
+    return base
 
 
-def get_config_path() -> Path:
-    """Get path to config file."""
-    return get_config_dir() / "config.toml"
+def config_path() -> Path:
+    return config_dir() / "config.toml"
 
 
 @dataclass
 class AudioConfig:
-    """Audio capture settings."""
-    sample_rate: int = 16000  # Whisper expects 16kHz
-    channels: int = 1         # Mono is fine for speech
-    device_name: str | None = None  # None = use default
-
-    # Dual-pass chunking
-    fast_chunk_duration: float = 6.0   # Seconds per fast chunk
-    slow_chunk_duration: float = 60.0  # Seconds per slow chunk
+    # Device names as listed by the capture backend; "" = system default.
+    mic_device: str = ""
+    system_device: str = ""
+    capture_mic: bool = True
+    capture_system: bool = True
+    save_audio: bool = True  # Ogg/Opus per stream, for the after-meeting pass
 
 
 @dataclass
-class WhisperConfig:
-    """Whisper transcription settings."""
-    fast_model: str = "base"    # Fast pass model
-    slow_model: str = "small"   # Slow pass model
-
-    device: str = "auto"        # auto, cpu, cuda
-    compute_type: str = "auto"  # auto, int8, float16, float32
-    language: str | None = "en" # None = auto-detect
-
-
-@dataclass
-class OutputConfig:
-    """Output settings."""
-    output_dir: Path = field(default_factory=lambda: Path.home() / "Documents" / "Squelch")
+class ASRConfig:
+    language: str = "en"  # default for new meetings: "en" or "fr"
+    chunk_ms: int = 560  # model chunk size: 80, 160, 560, 1120 (fr also 320)
+    threads: int = 0  # per decoder; 0 = automatic (a quarter of the CPU threads, 1 to 4)
+    pause: float = 1.0  # seconds without new words that ends a segment
+    max_segment: float = 20.0  # seconds; longer runs are split at a word boundary
+    models_dir: str = ""  # "" = <data_dir>/models
 
 
 @dataclass
 class LLMConfig:
-    """LLM configuration."""
-    provider: str = "ollama"  # "ollama" or "litellm"
-    endpoint: str = "http://localhost:11434/v1/chat/completions"  # For Ollama
-    model: str | None = None  # None = auto-detect for Ollama
-    max_tokens: int = 500
-    temperature: float = 0.7
-    context_segments: int = 20
+    provider: str = "ollama"  # "ollama" (local) or "litellm" (cloud, opt-in per meeting)
+    model: str = ""  # "" = first model Ollama reports
+    ollama_url: str = "http://localhost:11434"
+    max_tokens: int = 800
+    temperature: float = 0.3
+    context_minutes: float = 10.0  # transcript sent with a question (phase 2 adds retrieval)
 
 
 @dataclass
-class AppConfig:
-    """Application UI settings."""
-    theme: str = "textual-dark"
+class ServerConfig:
+    host: str = "127.0.0.1"  # keep local; the token check assumes it
+    port: int = 8765
+    open_browser: bool = True
+
+
+@dataclass
+class PathsConfig:
+    data_dir: str = ""  # "" = ~/Documents/Squelch
 
 
 @dataclass
 class Config:
-    """Main configuration container."""
     audio: AudioConfig = field(default_factory=AudioConfig)
-    whisper: WhisperConfig = field(default_factory=WhisperConfig)
-    output: OutputConfig = field(default_factory=OutputConfig)
+    asr: ASRConfig = field(default_factory=ASRConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
-    app: AppConfig = field(default_factory=AppConfig)
+    server: ServerConfig = field(default_factory=ServerConfig)
+    paths: PathsConfig = field(default_factory=PathsConfig)
 
-    def save(self) -> None:
-        """Save configuration to TOML file."""
-        config_path = get_config_path()
+    # ------------------------------------------------------------------ paths
+    @property
+    def data_dir(self) -> Path:
+        return Path(self.paths.data_dir).expanduser() if self.paths.data_dir else Path.home() / "Documents" / "Squelch"
 
-        # Build TOML content
+    @property
+    def models_dir(self) -> Path:
+        return Path(self.asr.models_dir).expanduser() if self.asr.models_dir else self.data_dir / "models"
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "squelch.db"
+
+    @property
+    def asr_threads(self) -> int:
+        if self.asr.threads > 0:
+            return self.asr.threads
+        return max(1, min(4, (os.cpu_count() or 4) // 4))
+
+    def meeting_dir(self, meeting_id: int) -> Path:
+        return self.data_dir / "meetings" / f"{meeting_id:05d}"
+
+    # --------------------------------------------------------------- persist
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    def update(self, data: dict) -> None:
+        """Merge a nested dict (e.g. from the settings page) into this config, ignoring unknown keys."""
+        for section in fields(self):
+            if section.name not in data or not isinstance(data[section.name], dict):
+                continue
+            target = getattr(self, section.name)
+            for f in fields(target):
+                if f.name in data[section.name]:
+                    value = data[section.name][f.name]
+                    current = getattr(target, f.name)
+                    try:
+                        value = type(current)(value)
+                    except (TypeError, ValueError):
+                        continue
+                    setattr(target, f.name, value)
+
+    def save(self, path: Path | None = None) -> None:
+        path = path or config_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
         lines = ["# Squelch configuration", ""]
-
-        # Audio section
-        lines.append("[audio]")
-        if self.audio.device_name:
-            lines.append(f'device_name = "{self.audio.device_name}"')
-        lines.append(f"fast_chunk_duration = {self.audio.fast_chunk_duration}")
-        lines.append(f"slow_chunk_duration = {self.audio.slow_chunk_duration}")
-        lines.append("")
-
-        # Whisper section
-        lines.append("[whisper]")
-        lines.append(f'fast_model = "{self.whisper.fast_model}"')
-        lines.append(f'slow_model = "{self.whisper.slow_model}"')
-        if self.whisper.language:
-            lines.append(f'language = "{self.whisper.language}"')
-        else:
-            lines.append('language = "auto"')
-        lines.append(f'device = "{self.whisper.device}"')
-        lines.append(f'compute_type = "{self.whisper.compute_type}"')
-        lines.append("")
-
-        # LLM section
-        lines.append("[llm]")
-        lines.append(f'provider = "{self.llm.provider}"')
-        if self.llm.model:
-            lines.append(f'model = "{self.llm.model}"')
-        lines.append(f"context_segments = {self.llm.context_segments}")
-        lines.append("")
-
-        # Output section - use forward slashes for cross-platform compatibility
-        lines.append("[output]")
-        output_path = str(self.output.output_dir).replace("\\", "/")
-        lines.append(f'output_dir = "{output_path}"')
-        lines.append("")
-
-        # App section
-        lines.append("[app]")
-        lines.append(f'theme = "{self.app.theme}"')
-        lines.append("")
-
-        config_path.write_text("\n".join(lines))
+        for section, values in self.to_dict().items():
+            lines.append(f"[{section}]")
+            for key, value in values.items():
+                lines.append(f"{key} = {_toml_value(value)}")
+            lines.append("")
+        path.write_text("\n".join(lines), encoding="utf-8")
 
     @classmethod
-    def load(cls) -> "Config":
-        """Load configuration from TOML file, or return defaults."""
-        config_path = get_config_path()
-        config = cls()
-
-        if not config_path.exists():
-            return config
-
-        try:
-            text = config_path.read_text()
-            data = tomllib.loads(text)
-
-            # Audio
-            if "audio" in data:
-                audio = data["audio"]
-                if "device_name" in audio:
-                    config.audio.device_name = audio["device_name"]
-                if "fast_chunk_duration" in audio:
-                    config.audio.fast_chunk_duration = float(audio["fast_chunk_duration"])
-                if "slow_chunk_duration" in audio:
-                    config.audio.slow_chunk_duration = float(audio["slow_chunk_duration"])
-
-            # Whisper
-            if "whisper" in data:
-                whisper = data["whisper"]
-                if "fast_model" in whisper:
-                    config.whisper.fast_model = whisper["fast_model"]
-                if "slow_model" in whisper:
-                    config.whisper.slow_model = whisper["slow_model"]
-                if "language" in whisper:
-                    lang = whisper["language"]
-                    config.whisper.language = None if lang == "auto" else lang
-                if "device" in whisper:
-                    config.whisper.device = whisper["device"]
-                if "compute_type" in whisper:
-                    config.whisper.compute_type = whisper["compute_type"]
-
-            # LLM
-            if "llm" in data:
-                llm = data["llm"]
-                if "provider" in llm:
-                    config.llm.provider = llm["provider"]
-                if "model" in llm:
-                    config.llm.model = llm["model"]
-                if "context_segments" in llm:
-                    config.llm.context_segments = int(llm["context_segments"])
-
-            # Output
-            if "output" in data:
-                output = data["output"]
-                if "output_dir" in output:
-                    config.output.output_dir = Path(output["output_dir"])
-
-            # App
-            if "app" in data:
-                app = data["app"]
-                if "theme" in app:
-                    config.app.theme = app["theme"]
-
-        except Exception as e:
-            # If config is corrupted, use defaults
-            import sys
-            print(f"Warning: Failed to load config: {e}", file=sys.stderr)
-
-        return config
+    def load(cls, path: Path | None = None) -> Config:
+        path = path or config_path()
+        cfg = cls()
+        if path.exists():
+            try:
+                cfg.update(tomllib.loads(path.read_text(encoding="utf-8")))
+            except Exception as e:  # corrupt file: keep defaults, don't crash
+                print(f"Warning: could not read {path}: {e}", file=sys.stderr)
+        return cfg
 
 
-# Load config on import
-config = Config.load()
+def _toml_value(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    s = str(value).replace("\\", "/") if isinstance(value, Path) else str(value)
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
