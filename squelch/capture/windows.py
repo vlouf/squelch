@@ -11,9 +11,13 @@ re-plugging.
 
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 
 from .base import AudioCallback, AudioSource, StreamResampler, to_mono
+
+log = logging.getLogger("squelch.capture")
 
 
 def _pa():
@@ -58,6 +62,7 @@ class WasapiSource(AudioSource):
         self._stream = None
         self._resample: StreamResampler | None = None
         self._channels = 1
+        self._int16 = False
 
     def _find(self, p) -> dict:
         pyaudio = _pa()
@@ -90,21 +95,51 @@ class WasapiSource(AudioSource):
         info = self._find(self._p)
         self.device_label = info["name"]
         rate = int(info["defaultSampleRate"])
-        self._channels = int(info["maxInputChannels"])
-        self._resample = StreamResampler(rate)
-        self._stream = self._p.open(
-            format=pyaudio.paFloat32,
-            channels=self._channels,
-            rate=rate,
-            input=True,
-            input_device_index=info["index"],
-            frames_per_buffer=rate // 10,
-            stream_callback=self._callback,
+        channels = max(1, int(info["maxInputChannels"]))
+
+        # WASAPI can refuse a format with "Unanticipated host error" (-9999) depending on
+        # the driver (virtual surround, Bluetooth hands-free, some USB headsets). Try the
+        # device's own float format first, then let PortAudio pick the buffer, then 16-bit.
+        attempts = [
+            (pyaudio.paFloat32, channels, rate // 10),
+            (pyaudio.paFloat32, channels, 0),  # 0 = paFramesPerBufferUnspecified
+            (pyaudio.paInt16, channels, 0),
+        ]
+        if channels > 2:
+            attempts.append((pyaudio.paInt16, 2, 0))
+        errors = []
+        for fmt, ch, fpb in attempts:
+            self._channels = ch
+            self._int16 = fmt == pyaudio.paInt16
+            self._resample = StreamResampler(rate)
+            try:
+                self._stream = self._p.open(
+                    format=fmt,
+                    channels=ch,
+                    rate=rate,
+                    input=True,
+                    input_device_index=info["index"],
+                    frames_per_buffer=fpb,
+                    stream_callback=self._callback,
+                )
+                self._stream.start_stream()
+                if errors:
+                    log.info("%s opened with fallback format after: %s", info["name"], "; ".join(errors))
+                return
+            except OSError as e:
+                errors.append(f"{'int16' if self._int16 else 'float32'}/{ch}ch/buffer {fpb or 'auto'}: {e}")
+                self._stream = None
+        raise RuntimeError(
+            f"Windows refused to open '{info['name']}' ({rate} Hz, {channels} ch). Tried: " + "; ".join(errors)
+            + ". If it's a Bluetooth headset in a call, or has virtual surround enabled, pick another "
+            "output in Settings or turn the enhancement off."
         )
-        self._stream.start_stream()
 
     def _callback(self, in_data, frame_count, time_info, status):
-        block = np.frombuffer(in_data, dtype=np.float32)
+        if self._int16:
+            block = np.frombuffer(in_data, dtype=np.int16).astype(np.float32) / 32768.0
+        else:
+            block = np.frombuffer(in_data, dtype=np.float32)
         self._emit(self._resample(to_mono(block, self._channels)))
         return (None, _pa().paContinue)
 

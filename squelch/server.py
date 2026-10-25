@@ -155,6 +155,22 @@ def create_app(manager: MeetingManager, bus: EventBus, token: str, port: int) ->
         except MeetingError as e:
             err(e, 404)
 
+    @app.post("/api/meetings/{meeting_id}/summarize")
+    async def summarize(meeting_id: int):
+        try:
+            manager.request_summary(meeting_id)
+        except MeetingError as e:
+            err(e, 404)
+        return {"ok": True}
+
+    @app.post("/api/meetings/{meeting_id}/refine")
+    async def refine(meeting_id: int):
+        try:
+            manager.request_refine(meeting_id)
+        except MeetingError as e:
+            err(e, 409)
+        return {"ok": True}
+
     @app.get("/api/meetings/{meeting_id}/export")
     async def get_export(meeting_id: int):
         m = store.meeting(meeting_id)

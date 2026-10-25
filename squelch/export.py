@@ -29,6 +29,10 @@ def render(meeting: dict, segments: list[dict], cards: list[dict]) -> str:
                f"{'French' if meeting['language'] == 'fr' else 'English'}")
     out.append("")
 
+    summary = [c for c in cards if c["type"] == "summary" and c["state"] != "dismissed" and c["body"].strip()]
+    if summary:
+        out += ["## Summary", "", summary_markdown(summary[-1]["body"]), ""]
+
     if meeting.get("notes", "").strip():
         out += ["## Notes", "", meeting["notes"].strip(), ""]
 
@@ -47,16 +51,31 @@ def render(meeting: dict, segments: list[dict], cards: list[dict]) -> str:
     return "\n".join(out).rstrip() + "\n"
 
 
+def summary_markdown(text: str) -> str:
+    """'Section:' lines become bold headings with blank lines around them, so Markdown
+    doesn't run the sections together (single newlines join lines in a paragraph)."""
+    out: list[str] = []
+    for raw in text.strip().splitlines():
+        line = raw.strip()
+        m = re.match(r"^([A-Z][A-Za-z ]{2,30}):\s*(.*)$", line)
+        if m:
+            out += ["", f"**{m[1]}**", ""] + ([m[2]] if m[2] else [])
+        elif line:
+            out.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
 def turns(segments: list[dict]) -> list[list[list[dict]]]:
     """Group segments into speaker turns, and turns into paragraphs (same rule as the page)."""
     result: list[list[list[dict]]] = []
     prev = None
     words = 0
     for s in segments:
-        if prev is None or s["source"] != prev["source"] or s["t0"] - prev["t1"] > 60:
+        if (prev is None or s["source"] != prev["source"] or s.get("turn_start")
+                or s["t0"] - prev["t1"] > 60):
             result.append([[s]])
             words = len(s["text"].split())
-        elif s["t0"] - prev["t1"] > 4 or (words >= 60 and prev["text"].rstrip().endswith((".", "?", "!"))):
+        elif new_paragraph(prev, s, words):
             result[-1].append([s])
             words = len(s["text"].split())
         else:
@@ -64,6 +83,14 @@ def turns(segments: list[dict]) -> list[list[list[dict]]]:
             words += len(s["text"].split())
         prev = s
     return result
+
+
+def new_paragraph(prev: dict, seg: dict, words: int) -> bool:
+    """Same rule as the page. The model punctuates fast speech sparsely, so pauses
+    and length matter as much as full stops."""
+    gap = seg["t0"] - prev["t1"]
+    sentence_end = prev["text"].rstrip().endswith((".", "?", "!"))
+    return (gap > 2 and words >= 25) or (words >= 50 and (sentence_end or gap > 0.6)) or words >= 80
 
 
 def filename(meeting: dict) -> str:

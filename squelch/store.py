@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS segment (
     asr_text    TEXT NOT NULL,             -- what the model produced, kept for evaluation
     stage       TEXT NOT NULL DEFAULT 'final',   -- 'final' | 'refined'
     edited      INTEGER NOT NULL DEFAULT 0,      -- 1 = user edited; later passes leave it alone
-    words       TEXT                       -- JSON, reserved for word timings
+    words       TEXT,                      -- JSON, reserved for word timings
+    turn_start  INTEGER NOT NULL DEFAULT 0       -- 1 = a different speaker starts here
 );
 CREATE INDEX IF NOT EXISTS segment_meeting ON segment(meeting_id, t0);
 CREATE TABLE IF NOT EXISTS screenshot (
@@ -55,6 +56,15 @@ CREATE TABLE IF NOT EXISTS card (
     state      TEXT NOT NULL DEFAULT 'new',  -- 'new' | 'accepted' | 'dismissed'
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS note (
+    id         INTEGER PRIMARY KEY,
+    meeting_id INTEGER NOT NULL REFERENCES meeting(id) ON DELETE CASCADE,
+    t0         REAL NOT NULL,   -- span of transcript these running notes cover
+    t1         REAL NOT NULL,
+    text       TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS note_meeting ON note(meeting_id, t0);
 CREATE TABLE IF NOT EXISTS llm_call (
     id         INTEGER PRIMARY KEY,
     meeting_id INTEGER REFERENCES meeting(id) ON DELETE SET NULL,
@@ -82,6 +92,13 @@ class Store:
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.execute("PRAGMA foreign_keys=ON")
             self._db.executescript(SCHEMA)
+            self._migrate()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after a database was created (caller holds the lock)."""
+        cols = {r[1] for r in self._db.execute("PRAGMA table_info(segment)")}
+        if "turn_start" not in cols:
+            self._db.execute("ALTER TABLE segment ADD COLUMN turn_start INTEGER NOT NULL DEFAULT 0")
 
     def _exec(self, sql: str, args: tuple = ()) -> sqlite3.Cursor:
         with self._lock:
@@ -134,10 +151,11 @@ class Store:
         self._exec("DELETE FROM meeting WHERE id = ?", (meeting_id,))
 
     # ---------------------------------------------------------------- segment
-    def add_segment(self, meeting_id: int, source: str, t0: float, t1: float, text: str) -> dict:
+    def add_segment(self, meeting_id: int, source: str, t0: float, t1: float, text: str,
+                    turn_start: bool = False) -> dict:
         cur = self._exec(
-            "INSERT INTO segment (meeting_id, source, t0, t1, text, asr_text) VALUES (?, ?, ?, ?, ?, ?)",
-            (meeting_id, source, t0, t1, text, text),
+            "INSERT INTO segment (meeting_id, source, t0, t1, text, asr_text, turn_start) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (meeting_id, source, t0, t1, text, text, int(turn_start)),
         )
         return self.segment(cur.lastrowid)
 
@@ -145,7 +163,31 @@ class Store:
         s = self._one("SELECT * FROM segment WHERE id = ?", (segment_id,))
         if s:
             s["edited"] = bool(s["edited"])
+            s["turn_start"] = bool(s["turn_start"])
         return s
+
+    def set_turn_start(self, segment_id: int) -> dict | None:
+        self._exec("UPDATE segment SET turn_start = 1 WHERE id = ?", (segment_id,))
+        return self.segment(segment_id)
+
+    def split_segment(self, segment_id: int, at: int, t_mid: float) -> tuple[dict, dict] | None:
+        """Split a model-written segment at character `at`; the second part starts a new turn.
+        User-edited segments are never split (the offsets no longer apply)."""
+        seg = self.segment(segment_id)
+        if seg is None or seg["edited"] or not (0 < at < len(seg["text"])):
+            return None
+        first, second = seg["text"][:at].strip(), seg["text"][at:].strip()
+        if not first or not second:
+            return None
+        t_mid = min(max(t_mid, seg["t0"]), seg["t1"])
+        a_first, a_second = seg["asr_text"][:at].strip(), seg["asr_text"][at:].strip()
+        self._exec("UPDATE segment SET text = ?, asr_text = ?, t1 = ? WHERE id = ?",
+                   (first, a_first, t_mid, segment_id))
+        cur = self._exec(
+            "INSERT INTO segment (meeting_id, source, t0, t1, text, asr_text, turn_start) VALUES (?, ?, ?, ?, ?, ?, 1)",
+            (seg["meeting_id"], seg["source"], t_mid, seg["t1"], second, a_second),
+        )
+        return self.segment(segment_id), self.segment(cur.lastrowid)
 
     def segments(self, meeting_id: int, since_t: float | None = None) -> list[dict]:
         if since_t is None:
@@ -156,7 +198,13 @@ class Store:
             )
         for r in rows:
             r["edited"] = bool(r["edited"])
+            r["turn_start"] = bool(r["turn_start"])
         return rows
+
+    def refine_segment(self, segment_id: int, text: str) -> dict | None:
+        """Replace model text with the after-meeting pass. Never touches user-edited segments."""
+        self._exec("UPDATE segment SET text = ?, stage = 'refined' WHERE id = ? AND edited = 0", (text, segment_id))
+        return self.segment(segment_id)
 
     def edit_segment(self, segment_id: int, text: str) -> dict | None:
         self._exec("UPDATE segment SET text = ?, edited = 1 WHERE id = ?", (text, segment_id))
@@ -193,12 +241,28 @@ class Store:
         return rows
 
     def update_card(self, card_id: int, **fields) -> dict | None:
-        allowed = {"title", "body", "state"}
-        sets = {k: v for k, v in fields.items() if k in allowed}
+        allowed = {"title", "body", "state", "refs"}
+        sets = {k: (json.dumps(v) if k == "refs" else v) for k, v in fields.items() if k in allowed}
         if sets:
             cols = ", ".join(f"{k} = ?" for k in sets)
             self._exec(f"UPDATE card SET {cols} WHERE id = ?", (*sets.values(), card_id))
         return self.card(card_id)
+
+    # ------------------------------------------------------------ running notes
+    def add_note(self, meeting_id: int, t0: float, t1: float, text: str) -> dict:
+        cur = self._exec("INSERT INTO note (meeting_id, t0, t1, text, created_at) VALUES (?, ?, ?, ?, ?)",
+                         (meeting_id, t0, t1, text, now()))
+        return self._one("SELECT * FROM note WHERE id = ?", (cur.lastrowid,))
+
+    def notes(self, meeting_id: int) -> list[dict]:
+        return self._all("SELECT * FROM note WHERE meeting_id = ? ORDER BY t0", (meeting_id,))
+
+    def clear_notes(self, meeting_id: int) -> None:
+        self._exec("DELETE FROM note WHERE meeting_id = ?", (meeting_id,))
+
+    def latest_card(self, meeting_id: int, type_: str) -> dict | None:
+        rows = [c for c in self.cards(meeting_id) if c["type"] == type_ and c["state"] != "dismissed"]
+        return rows[-1] if rows else None
 
     # ---------------------------------------------------------------- llm log
     def log_llm_call(self, meeting_id: int | None, purpose: str, provider: str, model: str, chars: int) -> None:

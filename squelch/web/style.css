@@ -106,17 +106,68 @@ select { border: 1px solid var(--line); border-radius: 6px; background: var(--su
 .status.error { color: var(--rec); }
 
 /* ---------------------------------------------------------------- layout */
-.layout { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) 360px; min-height: 0; }
-.stage { display: flex; flex-direction: column; min-height: 0; position: relative; border-right: 1px solid var(--line); }
-.side { display: grid; grid-template-rows: minmax(0, 1fr) minmax(180px, 40%); min-height: 0; background: var(--surface); }
+.layout {
+  --side-w: 360px;   /* set by dragging the splitters (app.js), remembered per browser */
+  --notes-h: 40%;
+  flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) 7px var(--side-w); min-height: 0;
+}
+.stage { display: flex; flex-direction: column; min-height: 0; position: relative; }
+.side { display: grid; grid-template-rows: minmax(80px, 1fr) 7px minmax(80px, var(--notes-h)); min-height: 0; background: var(--surface); }
+
+/* Splitters: a hairline that thickens under the pointer; keyboard arrows also resize. */
+.splitter { position: relative; background: transparent; touch-action: none; }
+.splitter::after { content: ""; position: absolute; background: var(--line); transition: background-color 120ms; }
+.splitter.v { cursor: col-resize; }
+.splitter.v::after { top: 0; bottom: 0; left: 3px; width: 1px; }
+.splitter.h { cursor: row-resize; }
+.splitter.h::after { left: 0; right: 0; top: 3px; height: 1px; }
+.splitter:hover::after, .splitter.dragging::after, .splitter:focus-visible::after { background: var(--them); }
+.splitter.v:hover::after, .splitter.v.dragging::after, .splitter.v:focus-visible::after { left: 2px; width: 3px; }
+.splitter.h:hover::after, .splitter.h.dragging::after, .splitter.h:focus-visible::after { top: 2px; height: 3px; }
+.splitter:focus-visible { outline: none; }
+body.resizing { user-select: none; }
+body.resizing.v { cursor: col-resize; }
+body.resizing.h { cursor: row-resize; }
 @media (max-width: 900px) {
   body { height: auto; min-height: 100vh; }
   .layout { grid-template-columns: 1fr; }
-  .stage { min-height: 70vh; border-right: 0; }
+  .stage { min-height: 70vh; }
   .side { grid-template-rows: auto auto; }
+  .splitter { display: none; }
 }
 
-.viewing { padding: 8px 24px; font-size: 13px; color: var(--muted); display: flex; gap: 16px; flex-wrap: wrap; border-bottom: 1px solid var(--line); }
+.viewing {
+  padding: 8px 16px 8px 24px; font-size: 13px; color: var(--muted);
+  display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap;
+  border-bottom: 1px solid var(--line); background: var(--surface);
+}
+.viewing-meta { font-variant-numeric: tabular-nums; }
+.viewing-actions { display: flex; gap: 8px; margin-left: auto; flex-wrap: wrap; }
+
+/* Actions on a past meeting: tinted buttons with an icon; a running job fills its button. */
+button.action {
+  --p: 0;  /* progress 0..1, set from app.js */
+  display: inline-flex; align-items: center; gap: 7px;
+  padding: 6px 12px 6px 10px; border-radius: 999px; font-size: 13px; font-weight: 600;
+  justify-content: center; font-variant-numeric: tabular-nums;
+  color: var(--them);
+  border: 1px solid color-mix(in srgb, var(--them) 35%, transparent);
+  background:
+    linear-gradient(90deg, color-mix(in srgb, var(--them) 26%, transparent) calc(var(--p) * 100%), transparent 0),
+    color-mix(in srgb, var(--them) 9%, var(--surface));
+  transition: border-color 120ms, background-color 120ms, color 120ms;
+}
+button.action svg { width: 15px; height: 15px; flex: none; }
+button.action:hover:not(:disabled) {
+  border-color: var(--them);
+  background: color-mix(in srgb, var(--them) 16%, var(--surface));
+}
+button.action:active:not(:disabled) { transform: translateY(1px); }
+button.action.busy { cursor: progress; opacity: 1; border-style: dashed; }
+button.action.busy svg { animation: spin 1.6s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { button.action.busy svg { animation: none; } }
+@media (max-width: 900px) { .viewing-actions { margin-left: 0; } }
 
 /* ------------------------------------------------------------ transcript */
 .transcript { flex: 1; min-height: 0; overflow-y: auto; padding: 20px 24px 40px; }
@@ -155,7 +206,6 @@ b.me { color: var(--me); } b.them { color: var(--them); }
 
 /* ------------------------------------------------------------- sidebar */
 .panel { padding: 14px 16px; min-height: 0; display: flex; flex-direction: column; }
-.panel + .panel { border-top: 1px solid var(--line); }
 .panel h2 { font-size: 14px; margin: 0 0 10px; display: flex; justify-content: space-between; }
 .answers #cards { overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
 .hint { color: var(--muted); font-size: 13px; margin: 0; }
@@ -200,3 +250,15 @@ b.me { color: var(--me); } b.them { color: var(--them); }
   background: var(--ink); color: var(--bg); padding: 10px 14px; border-radius: 8px; font-size: 14px;
 }
 .toast button.link { color: inherit; margin-left: 8px; }
+
+/* ------------------------------------------------------------ phase 2 */
+mark { background: color-mix(in srgb, var(--me) 28%, transparent); color: inherit; border-radius: 2px; padding: 0 1px; }
+.seg.flash { background: color-mix(in srgb, var(--them) 30%, transparent); transition: background-color 600ms; }
+.card.alert { border-left: 3px solid var(--me); }
+.card.alert .a { font-size: 14px; color: var(--muted); }
+.card.summary { background: var(--surface); }
+.card.summary .a h3 { font-size: 13px; margin: 10px 0 2px; }
+.card.summary .a h3:first-child { margin-top: 0; }
+.card.summary .a p { margin: 0 0 4px; }
+.card.summary .a ul { margin: 0 0 4px; padding-left: 18px; }
+.card.summary .a { white-space: normal; }

@@ -49,9 +49,22 @@
   <main class="layout">
     <section class="stage" aria-label="Transcript">
       <div id="viewing" class="viewing" hidden>
-        <span id="viewing-text"></span>
-        <button id="export" type="button" class="link">Download Markdown</button>
+        <span id="viewing-text" class="viewing-meta"></span>
         <button id="back-live" type="button" class="link" hidden>Back to the live meeting</button>
+        <div class="viewing-actions">
+          <button id="export" type="button" class="action" title="Save the notes, summary and transcript as a Markdown file">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v7.5M4.75 6.75 8 10l3.25-3.25M3 13.25h10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span class="label">Download Markdown</span>
+          </button>
+          <button id="summarize" type="button" class="action" title="Write a new summary of this meeting">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4h10M3 8h10M3 12h6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            <span class="label">Summarize</span>
+          </button>
+          <button id="refine" type="button" class="action" title="Re-transcribe the saved audio with a larger model; your edits are kept">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7 1.5l1.3 3.4L11.7 6.2 8.3 7.5 7 10.9 5.7 7.5 2.3 6.2l3.4-1.3zM12.5 9.5l.6 1.4 1.4.6-1.4.6-.6 1.4-.6-1.4-1.4-.6 1.4-.6z" fill="currentColor"/></svg>
+            <span class="label">Improve transcript</span>
+          </button>
+        </div>
       </div>
       <div id="transcript" class="transcript" aria-live="off">
         <div id="empty" class="empty">
@@ -69,11 +82,16 @@
       </form>
     </section>
 
+    <div id="split-v" class="splitter v" role="separator" aria-orientation="vertical" tabindex="0"
+         aria-label="Resize the side panel" title="Drag to resize. Double-click to reset."></div>
+
     <aside class="side">
-      <section class="panel answers" aria-label="Answers">
-        <h2>Answers</h2>
-        <div id="cards"><p class="hint">Answers to your questions appear here.</p></div>
+      <section class="panel answers" aria-label="Assistant">
+        <h2>Assistant</h2>
+        <div id="cards"><p class="hint">Answers, alerts and the meeting summary appear here.</p></div>
       </section>
+      <div id="split-h" class="splitter h" role="separator" aria-orientation="horizontal" tabindex="0"
+           aria-label="Resize answers and notes" title="Drag to resize. Double-click to reset."></div>
       <section class="panel notes" aria-label="Notes">
         <h2>Notes <span id="notes-state" class="saved"></span></h2>
         <textarea id="notes" placeholder="Your own notes. Saved as you type and included in the export." disabled></textarea>
@@ -110,7 +128,21 @@
           </select>
         </label>
         <label>Pause that ends a line (seconds) <input type="number" name="asr.pause" min="0.5" max="5" step="0.1"></label>
-        <p class="hint">Threads and pause changes apply the next time Squelch starts.</p>
+        <label><input type="checkbox" name="asr.speaker_changes"> Start a new block when the speaker on the call changes</label>
+        <label>Speaker-change sensitivity (0.3 fewer breaks, 0.6 more) <input type="number" name="asr.speaker_threshold" min="0.2" max="0.8" step="0.05"></label>
+        <p class="hint">Pause and speaker-change settings apply the next time Squelch starts.</p>
+      </fieldset>
+      <fieldset>
+        <legend>Alerts</legend>
+        <label><input type="checkbox" name="plugins.alerts"> Alert me when someone on the call says…</label>
+        <label>Alert words, comma-separated <input type="text" name="plugins.alert_words" placeholder="Your name, project names"></label>
+        <label><input type="checkbox" name="plugins.alert_sound"> Play a sound</label>
+        <label><input type="checkbox" name="plugins.alerts_include_mic"> Also match what I say</label>
+      </fieldset>
+      <fieldset>
+        <legend>After the meeting</legend>
+        <label><input type="checkbox" name="plugins.summary"> Write a summary</label>
+        <label><input type="checkbox" name="refine.enabled"> Improve the transcript with a larger model (runs in the background; 490 MB download the first time)</label>
       </fieldset>
       <fieldset>
         <legend>AI</legend>
@@ -120,7 +152,8 @@
         <label>Model <input type="text" name="llm.model" list="ollama-models" placeholder="First Ollama model"></label>
         <datalist id="ollama-models"></datalist>
         <label>Ollama address <input type="text" name="llm.ollama_url"></label>
-        <label>Minutes of transcript sent with a question <input type="number" name="llm.context_minutes" min="1" max="240" step="1"></label>
+        <label>Minutes of recent transcript sent word for word with a question <input type="number" name="llm.context_minutes" min="1" max="60" step="1"></label>
+        <label>Write running notes every (minutes) <input type="number" name="llm.notes_minutes" min="1" max="30" step="1"></label>
       </fieldset>
       <p id="data-dir" class="hint"></p>
       <div class="sheet-actions"><button type="submit" class="primary">Save settings</button></div>

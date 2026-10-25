@@ -37,6 +37,8 @@
     editing: null,       // segment id being edited
     pendingRender: false,
     clockBase: 0,        // Date.now() at meeting t=0
+    alertWords: [],      // from Settings
+    alertSurfaces: [],   // spellings that triggered alerts this session
   };
 
   // ------------------------------------------------------------ helpers
@@ -93,11 +95,16 @@
   // A turn is one speaker's run; inside it, segments flow as inline text and a new
   // paragraph starts after a sentence end once the paragraph is long, or after a gap.
   const words = (t) => t.split(/\s+/).filter(Boolean).length;
+  // Same rule as export.new_paragraph: the model punctuates fast speech sparsely,
+  // so pauses and length matter as much as full stops.
   function newPara(prev, seg, paraWords) {
     if (!prev) return true;
-    if (seg.t0 - prev.t1 > 4) return true;
-    return paraWords >= 60 && /[.?!]$/.test(prev.text.trim());
+    const gap = seg.t0 - prev.t1;
+    const sentenceEnd = /[.?!]$/.test(prev.text.trim());
+    return (gap > 2 && paraWords >= 25) || (paraWords >= 50 && (sentenceEnd || gap > 0.6)) || paraWords >= 80;
   }
+  const sameTurn = (prev, seg) =>
+    prev && prev.source === seg.source && !seg.turn_start && seg.t0 - prev.t1 <= 60;
   function appendToTurn(turn, prev, seg) {
     const lines = turn.querySelector(".lines");
     let para = lines.lastElementChild;
@@ -112,10 +119,31 @@
     para.dataset.words = String(Number(para.dataset.words) + words(seg.text));
   }
 
+  // Alert words (Settings) and the spellings that triggered alerts are highlighted.
+  let hlRegex = null;
+  function setHighlights(words) {
+    const list = [...new Set(words.map((w) => w.trim()).filter((w) => w.length > 1))]
+      .map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+"));
+    hlRegex = list.length ? new RegExp(`\\b(${list.join("|")})\\b`, "gi") : null;
+  }
+  function fillText(node, text) {
+    node.textContent = "";
+    if (!hlRegex) { node.textContent = text; return; }
+    let at = 0;
+    for (const m of text.matchAll(hlRegex)) {
+      if (m.index > at) node.append(text.slice(at, m.index));
+      node.append(el("mark", "", m[0]));
+      at = m.index + m[0].length;
+    }
+    node.append(text.slice(at));
+  }
+
   function segEl(seg) {
-    const p = el("span", "seg" + (seg.edited ? " edited" : ""), seg.text);
+    const p = el("span", "seg" + (seg.edited ? " edited" : "") + (seg.stage === "refined" ? " refined" : ""));
+    fillText(p, seg.text);
     p.dataset.id = seg.id;
-    p.title = seg.edited ? "Edited by you" : "Click to correct";
+    p.title = seg.edited ? "Edited by you" : seg.stage === "refined" ? "Improved after the meeting. Click to correct"
+      : "Click to correct";
     return p;
   }
 
@@ -125,7 +153,7 @@
     box.textContent = "";
     let turn = null, prev = null;
     for (const s of S.segs) {
-      const same = prev && prev.source === s.source && s.t0 - prev.t1 <= 60;
+      const same = sameTurn(prev, s);
       if (!same) {
         turn = turnEl(s.source, s.t0);
         box.append(turn);
@@ -146,7 +174,7 @@
       const box = $("segments");
       const prev = S.segs[S.segs.length - 2];
       let turn = box.lastElementChild;
-      const same = turn && prev && prev.source === seg.source && seg.t0 - prev.t1 <= 60;
+      const same = turn && sameTurn(prev, seg);
       if (!same) {
         turn = turnEl(seg.source, seg.t0);
         box.append(turn);
@@ -163,10 +191,16 @@
   function updateSegment(seg) {
     const i = S.segs.findIndex((s) => s.id === seg.id);
     if (i === -1) return;
+    const regroup = !!S.segs[i].turn_start !== !!seg.turn_start;
     S.segs[i] = seg;
+    if (regroup) { renderAll(); return; }
     if (S.editing === seg.id) return;
     const p = $("segments").querySelector(`.seg[data-id="${seg.id}"]`);
-    if (p) { p.textContent = seg.text; p.classList.toggle("edited", seg.edited); }
+    if (p) {
+      fillText(p, seg.text);
+      p.classList.toggle("edited", seg.edited);
+      p.classList.toggle("refined", seg.stage === "refined");
+    }
   }
 
   function renderPartials() {
@@ -235,26 +269,112 @@
     if (!c) {
       c = el("article", "card");
       c.dataset.id = card.id;
-      c.append(el("p", "q"), el("p", "a"));
+      c.append(el("p", "q"), el("div", "a"));
       const actions = el("div", "actions");
-      for (const [label, state] of [["Keep", "accepted"], ["Dismiss", "dismissed"]]) {
+      const btn = (label, fn) => {
         const b = el("button", "link", label);
         b.type = "button";
-        b.onclick = () => api("PATCH", `/api/cards/${card.id}`, { state }).catch(fail);
+        b.onclick = fn;
         actions.append(b);
+      };
+      if (card.type === "alert") {
+        btn("Show in transcript", () => jumpTo(S.cards.get(card.id)));
+      } else if (card.type === "summary") {
+        btn("Copy", () => navigator.clipboard.writeText(S.cards.get(card.id).body).then(() => toast("Summary copied")));
+      } else {
+        btn("Keep", () => api("PATCH", `/api/cards/${card.id}`, { state: "accepted" }).catch(fail));
       }
+      btn("Dismiss", () => api("PATCH", `/api/cards/${card.id}`, { state: "dismissed" }).catch(fail));
       c.append(actions);
       box.append(c);
     }
-    c.className = `card ${card.state}`;
+    c.className = `card ${card.type} ${card.state}`;
     c.querySelector(".q").textContent = card.title;
-    c.querySelector(".a").textContent = card.body;
+    const a = c.querySelector(".a");
+    if (card.type === "summary") renderSummary(a, card.body);
+    else a.textContent = card.body;
     box.scrollTop = box.scrollHeight;
+  }
+
+  // Summary text: "Section:" lines become headings, "- " lines become list items. Built
+  // with DOM nodes (never innerHTML), so model output can't inject markup.
+  function renderSummary(node, text) {
+    node.textContent = "";
+    let ul = null;
+    for (const raw of text.split("\n")) {
+      const line = raw.trim();
+      if (!line) { ul = null; continue; }
+      const item = /^[-*•]\s+(.*)$/.exec(line);
+      if (item) {
+        if (!ul) { ul = el("ul"); node.append(ul); }
+        ul.append(el("li", "", item[1]));
+        continue;
+      }
+      ul = null;
+      const head = /^([A-Z][A-Za-z ]{2,30}):\s*(.*)$/.exec(line);
+      if (head) {
+        node.append(el("h3", "", head[1]));
+        if (head[2]) node.append(el("p", "", head[2]));
+      } else {
+        node.append(el("p", "", line));
+      }
+    }
+  }
+
+  function jumpTo(card) {
+    const id = card && card.refs && card.refs[0];
+    let target = id && $("segments").querySelector(`.seg[data-id="${id}"]`);
+    if (!target && card) {
+      // Alert raised from live text before its line was saved: among the lines containing
+      // the alert word, take the one sharing the most words with the alert's text.
+      const words = (t) => new Set(t.toLowerCase().match(/[\w']+/g) || []);
+      const want = words(card.body);
+      const key = (/“(.+)”/.exec(card.title) || [])[1];
+      let best = 0;
+      for (const n of $("segments").querySelectorAll(".seg")) {
+        const have = words(n.textContent);
+        if (key && ![...words(key)].every((w) => have.has(w))) continue;
+        const score = [...want].filter((w) => have.has(w)).length;
+        if (score > best) { best = score; target = n; }
+      }
+    }
+    if (!target) { toast("That line is not in this transcript yet."); return; }
+    S.follow = false;
+    target.scrollIntoView({ block: "center", behavior: "smooth" });
+    target.classList.add("flash");
+    setTimeout(() => target.classList.remove("flash"), 2000);
+  }
+
+  // Two short tones; no audio file needed.
+  let audioCtx;
+  function chime() {
+    try {
+      audioCtx = audioCtx || new AudioContext();
+      [0, 0.18].forEach((delay, i) => {
+        const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+        o.frequency.value = i ? 988 : 784;
+        g.gain.setValueAtTime(0.0001, audioCtx.currentTime + delay);
+        g.gain.exponentialRampToValueAtTime(0.15, audioCtx.currentTime + delay + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + delay + 0.16);
+        o.connect(g).connect(audioCtx.destination);
+        o.start(audioCtx.currentTime + delay);
+        o.stop(audioCtx.currentTime + delay + 0.18);
+      });
+    } catch { /* audio blocked until the page has been clicked once */ }
+  }
+  let flashTimer = 0;
+  function flashTitle(text) {
+    clearInterval(flashTimer);
+    let on = false, n = 0;
+    flashTimer = setInterval(() => {
+      document.title = (on = !on) ? text : "Squelch";
+      if (++n > 9 || document.hasFocus()) { clearInterval(flashTimer); document.title = "Squelch"; }
+    }, 700);
   }
 
   function resetCards() {
     S.cards.clear();
-    $("cards").innerHTML = '<p class="hint">Answers to your questions appear here.</p>';
+    $("cards").innerHTML = '<p class="hint">Answers, alerts and the meeting summary appear here.</p>';
   }
 
   // ------------------------------------------------------------ meetings
@@ -280,10 +400,16 @@
     const past = S.view && !isViewingLive();
     if (!S.view) { $("viewing").hidden = true; return; }
     const d = new Date(S.view.started_at);
+    const mins = S.segs.length ? Math.max(1, Math.round(S.segs[S.segs.length - 1].t1 / 60)) : 0;
     $("viewing-text").textContent = past
-      ? `${S.view.title}, ${d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}`
+      ? `Recorded ${d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}` +
+        (mins ? `, ${mins} min` : "")
       : "Live meeting";
+    if (S.summarizing !== S.view.id) setBusy("summarize", null);
+    if (past && S.refining !== S.view.id) setBusy("refine", null);
     $("export").hidden = !past;
+    $("summarize").hidden = !past;
+    $("refine").hidden = !past;
     $("back-live").hidden = !(past && S.live);
     $("viewing").hidden = !past;
   }
@@ -324,6 +450,46 @@
   }
 
   // ------------------------------------------------------------ status
+  // A job running on the meeting on screen shows inside its button; otherwise in the status line.
+  function setBusy(id, label, progress) {
+    const b = $(id);
+    if (!b.dataset.idle) b.dataset.idle = b.querySelector(".label").textContent;
+    const busy = label !== null;
+    if (busy && !b.classList.contains("busy")) b.style.minWidth = `${b.offsetWidth}px`;  // no layout jump
+    if (!busy) b.style.minWidth = "";
+    b.classList.toggle("busy", busy);
+    b.disabled = busy;
+    b.querySelector(".label").textContent = busy ? label : b.dataset.idle;
+    b.style.setProperty("--p", busy && progress != null ? String(progress) : "0");
+  }
+
+  function setRefineStatus(ev) {
+    S.refining = ["downloading", "loading", "running"].includes(ev.state) ? ev.meeting_id : null;
+    const box = $("status");
+    const here = S.view && S.view.id === ev.meeting_id;
+    const name = here ? "this meeting" : "the last meeting";
+    if (here) {
+      const pct = Math.round((ev.progress || 0) * 100);
+      if (ev.state === "downloading") setBusy("refine", `Downloading model ${pct}%`, ev.progress);
+      else if (ev.state === "loading") setBusy("refine", "Loading model…", null);
+      else if (ev.state === "running") setBusy("refine", `Improving… ${pct}%`, ev.progress);
+      else setBusy("refine", null);
+      if (ev.state === "done") toast(`Transcript improved: ${ev.changed} lines updated.`);
+      if (ev.state === "error") toast(`Could not improve the transcript: ${ev.error}`);
+      if (!box.classList.contains("error")) box.hidden = true;
+      return;
+    }
+    let text = "";
+    if (ev.state === "downloading") text = `Downloading the re-transcription model (first time only): ${Math.round(ev.progress * 100)}%`;
+    else if (ev.state === "loading") text = "Loading the re-transcription model…";
+    else if (ev.state === "running") text = `Improving the transcript of ${name}: ${Math.round(ev.progress * 100)}%`;
+    else if (ev.state === "done") toast(`Transcript of ${name} improved: ${ev.changed} lines updated.`);
+    else if (ev.state === "error") toast(`Could not improve the transcript: ${ev.error}`);
+    box.classList.remove("error");
+    box.textContent = text;
+    box.hidden = !text;
+  }
+
   function setAsrStatus(st) {
     const box = $("status");
     let text = "";
@@ -362,6 +528,8 @@
       case "hello": {
         const st = ev.state;
         S.provider = st.llm.provider;
+        S.alertWords = (st.alert_words || "").split(",");
+        setHighlights([...S.alertWords, ...S.alertSurfaces]);
         $("cloud-wrap").hidden = S.provider === "ollama";
         setAsrStatus(st.asr);
         setLive(st.meeting, st.sources, st.elapsed);
@@ -403,6 +571,15 @@
       case "transcript.final":
         if (S.view && ev.meeting_id === S.view.id) addSegment(ev.segment);
         break;
+      case "transcript.split":
+        if (S.view && ev.meeting_id === S.view.id) {
+          const i = S.segs.findIndex((s) => s.id === ev.segment.id);
+          if (i !== -1) S.segs[i] = ev.segment;
+          S.segs.splice(i + 1, 0, ev.new);
+          S.segs.sort((a, b) => a.t0 - b.t0 || a.id - b.id);
+          renderAll();
+        }
+        break;
       case "transcript.updated":
       case "transcript.edited":
         if (S.view && ev.meeting_id === S.view.id) updateSegment(ev.segment);
@@ -410,6 +587,25 @@
       case "card.posted":
       case "card.updated":
         renderCard(ev.card);
+        if (ev.card.type === "summary" && ev.done !== false && ev.card.state !== "dismissed"
+            && ev.card.meeting_id === S.summarizing) {
+          S.summarizing = null;
+          setBusy("summarize", null);
+        }
+        break;
+      case "alert":
+        if (!S.alertSurfaces.includes(ev.surface)) {
+          S.alertSurfaces.push(ev.surface);
+          setHighlights([...S.alertWords, ...S.alertSurfaces]);
+          renderAll();
+        }
+        if (ev.live) {
+          if (ev.sound) chime();
+          if (!document.hasFocus()) flashTitle(`“${ev.word}” mentioned`);
+        }
+        break;
+      case "refine.status":
+        setRefineStatus(ev);
         break;
     }
   }
@@ -482,6 +678,17 @@
     } catch (e) { fail(e); }
   }
   $("export").onclick = () => S.view && download(S.view.id);
+  $("summarize").onclick = () => {
+    if (!S.view) return;
+    S.summarizing = S.view.id;
+    setBusy("summarize", "Summarizing…", null);
+    api("POST", `/api/meetings/${S.view.id}/summarize`).catch((e) => { setBusy("summarize", null); fail(e); });
+  };
+  $("refine").onclick = () => {
+    if (!S.view) return;
+    setBusy("refine", "Starting…", null);
+    api("POST", `/api/meetings/${S.view.id}/refine`).catch((e) => { setBusy("refine", null); fail(e); });
+  };
   $("back-live").onclick = () => S.live && view(S.live.id).catch(fail);
 
   // ------------------------------------------------------------ meetings sheet
@@ -553,12 +760,85 @@
     try {
       const { settings } = await api("PUT", "/api/settings", data);
       S.provider = settings.llm.provider;
+      S.alertWords = settings.plugins.alert_words.split(",");
+      setHighlights([...S.alertWords, ...S.alertSurfaces]);
+      renderAll();
       $("cloud-wrap").hidden = S.provider === "ollama";
       $("language").value = settings.asr.language;
       $("settings").close();
       toast("Settings saved");
     } catch (err) { fail(err); }
   };
+
+  // ------------------------------------------------------------ splitters
+  // Side panel width and the answers/notes split; remembered in this browser only.
+  const layout = document.querySelector(".layout");
+  const side = document.querySelector(".side");
+  const store = {
+    get: (k) => { try { return localStorage.getItem(k); } catch { return null; } },
+    set: (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode etc. */ } },
+    del: (k) => { try { localStorage.removeItem(k); } catch { /* ignore */ } },
+  };
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+  function setSideWidth(px) {
+    const w = clamp(px, 260, Math.max(300, window.innerWidth - 420));
+    layout.style.setProperty("--side-w", `${Math.round(w)}px`);
+    return w;
+  }
+  function setNotesHeight(px) {
+    const h = clamp(px, 80, side.clientHeight - 87);
+    layout.style.setProperty("--notes-h", `${Math.round(h)}px`);
+    return h;
+  }
+  const savedW = Number(store.get("squelch-side-w"));
+  if (savedW) setSideWidth(savedW);
+  const savedH = Number(store.get("squelch-notes-h"));
+  if (savedH) requestAnimationFrame(() => setNotesHeight(savedH));
+
+  function makeSplitter(el, axis, apply, key, current, reset) {
+    el.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      el.setPointerCapture(e.pointerId);
+      el.classList.add("dragging");
+      document.body.classList.add("resizing", axis);
+      const start = axis === "v" ? e.clientX : e.clientY;
+      const from = current();
+      const move = (ev) => {
+        const delta = (axis === "v" ? ev.clientX : ev.clientY) - start;
+        apply(from - delta);  // dragging left/up grows the panel to the right/below
+      };
+      const up = () => {
+        el.removeEventListener("pointermove", move);
+        el.removeEventListener("pointerup", up);
+        el.removeEventListener("pointercancel", up);
+        el.classList.remove("dragging");
+        document.body.classList.remove("resizing", axis);
+        store.set(key, String(Math.round(current())));
+      };
+      el.addEventListener("pointermove", move);
+      el.addEventListener("pointerup", up);
+      el.addEventListener("pointercancel", up);
+    });
+    el.addEventListener("keydown", (e) => {
+      const grow = axis === "v" ? "ArrowLeft" : "ArrowUp";
+      const shrink = axis === "v" ? "ArrowRight" : "ArrowDown";
+      if (e.key !== grow && e.key !== shrink) return;
+      e.preventDefault();
+      apply(current() + (e.key === grow ? 24 : -24));
+      store.set(key, String(Math.round(current())));
+    });
+    el.addEventListener("dblclick", () => { reset(); store.del(key); });
+  }
+  makeSplitter($("split-v"), "v", setSideWidth, "squelch-side-w",
+    () => side.getBoundingClientRect().width,
+    () => layout.style.removeProperty("--side-w"));
+  makeSplitter($("split-h"), "h", setNotesHeight, "squelch-notes-h",
+    () => document.querySelector(".notes").getBoundingClientRect().height,
+    () => layout.style.removeProperty("--notes-h"));
+  window.addEventListener("resize", () => {
+    const w = Number(store.get("squelch-side-w"));
+    if (w) setSideWidth(w);
+  });
 
   // ------------------------------------------------------------ boot
   if (!token) {

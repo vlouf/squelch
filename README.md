@@ -11,6 +11,8 @@ machine by default.
 ## What it does
 
 - **Both sides of the call**: your mic is labelled **Me**, system audio **Them**.
+  When the voice on the call changes, a new Them block starts (speaker-change
+  detection, not identification; a 40 MB model downloaded on first use).
 - **Live text within about a second**: NVIDIA Nemotron streaming models (INT8,
   CPU) through sherpa-onnx. English, or French for French meetings.
 - **Edit in place**: click any line to correct it. Edits are kept, marked,
@@ -18,7 +20,15 @@ machine by default.
 - **Saved as you go**: SQLite plus the audio of each meeting (Ogg/Opus), so a
   crash loses at most the line being spoken.
 - **Ask about the meeting**: questions go to a local LLM (Ollama) by default;
-  cloud models are an explicit per-meeting opt-in.
+  cloud models are an explicit per-meeting opt-in. Answers draw on running
+  notes of the whole meeting, the most relevant earlier passages, and the last
+  few minutes word for word.
+- **Alerts**: when someone on the call says your name or another alert word,
+  the line is highlighted, an alert card appears and (optionally) a chime plays.
+- **After the meeting**: a summary (decisions, action items, open questions),
+  then the transcript is re-transcribed with a larger model (Parakeet v3,
+  490 MB download once) for punctuation and accuracy; your edits are kept.
+  Both are also available for past meetings (Summarize, Improve transcript).
 - **Markdown export** when you stop: notes, questions and the transcript.
 
 ## Platforms

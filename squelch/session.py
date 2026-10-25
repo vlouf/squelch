@@ -21,8 +21,12 @@ from . import export
 from .asr import ASREngine
 from .capture import AudioSource, FileSource, make_source
 from .config import Config
+from .digest import Digester
 from .events import EventBus
-from .llm import SYSTEM_PROMPT, LLMClient, LLMError
+from .llm import ANSWER_REMINDER, SYSTEM_PROMPT, LLMClient, LLMError
+from .plugins import PluginHost, builtin_plugins
+from .qa import build_context
+from .refine import Refiner
 from .store import Store, now
 
 log = logging.getLogger("squelch.session")
@@ -42,21 +46,48 @@ class MeetingManager:
         self.dev_file = dev_file  # {"path", "speed", "start", "duration"} replaces live capture
         self.llm = LLMClient(cfg.llm, store)
         self.asr = ASREngine(cfg.models_dir, cfg.asr_threads, cfg.asr.pause, cfg.asr.max_segment,
-                             self._on_asr_event)
+                             self._on_asr_event,
+                             speaker_threshold=cfg.asr.speaker_threshold if cfg.asr.speaker_changes else 0.0)
         self.meeting: dict | None = None
         self.sources: dict[str, AudioSource] = {}
         self.offsets: dict[str, float] = {}
         self.writers: dict = {}
         self.last_segment: dict[str, int] = {}
+        self.seq_map: dict[tuple[str, int], int] = {}  # (source, ASR final seq) -> segment id
         self._level_at: dict[str, float] = {}
         self._level_acc: dict[str, list[float]] = {}
         self._lock = asyncio.Lock()
         self._t0 = 0.0
+        self.digest = Digester(self)
+        self.refiner = Refiner(self)
+        self.plugins = PluginHost(self, builtin_plugins())
+        self._background: set[asyncio.Task] = set()
 
     # ------------------------------------------------------------ lifecycle
     def startup(self) -> None:
         self.asr.start()
         self.asr.load(self.cfg.asr.language, self.cfg.asr.chunk_ms)
+        self.plugins.start()
+        self.bus.subscribe(self._reexport_on)
+
+    def _spawn(self, coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+        return task
+
+    def _reexport_on(self, ev: dict) -> None:
+        """Keep the Markdown export current when the summary or the re-transcription finishes."""
+        t = ev.get("type")
+        if t == "card.updated" and ev.get("done") and ev["card"].get("type") == "summary":
+            self.export(ev["card"]["meeting_id"])
+        elif t == "refine.status" and ev.get("state") == "done":
+            self.export(ev["meeting_id"])
+
+    async def _after_meeting(self, meeting_id: int) -> None:
+        await self.digest.finish(meeting_id)  # -> notes.complete -> summary plugin
+        if self.cfg.refine.enabled and self.cfg.audio.save_audio:
+            await self.refiner.refine(meeting_id)
 
     async def shutdown(self) -> None:
         if self.meeting is not None:
@@ -65,6 +96,9 @@ class MeetingManager:
             except Exception:
                 log.exception("stopping meeting on shutdown")
         self.asr.close()
+        await self.plugins.stop()
+        for t in list(self._background):
+            t.cancel()
 
     def elapsed(self) -> float:
         return time.monotonic() - self._t0 if self.meeting else 0.0
@@ -77,6 +111,7 @@ class MeetingManager:
             "asr": self.asr.status,
             "dev_file": self.dev_file["path"] if self.dev_file else None,
             "llm": {"provider": self.cfg.llm.provider, "model": self.cfg.llm.model},
+            "alert_words": self.cfg.plugins.alert_words if self.cfg.plugins.alerts else "",
         }
 
     # --------------------------------------------------------------- start
@@ -103,6 +138,7 @@ class MeetingManager:
             mdir.mkdir(parents=True, exist_ok=True)
             self.meeting = m
             self.last_segment = {}
+            self.seq_map = {}
             self.asr.begin(language, self.cfg.asr.chunk_ms, kinds)
             self._t0 = time.monotonic()
 
@@ -187,14 +223,38 @@ class MeetingManager:
             self.meeting = None
             ended = self.store.meeting(m["id"])
             self.bus.publish({"type": "meeting.ended", "meeting": ended, "export_path": str(path)})
+            self._spawn(self._after_meeting(m["id"]))
             return ended
 
     def export(self, meeting_id: int) -> Path:
         m = self.store.meeting(meeting_id)
         path = export.write(self.cfg.data_dir / "exports", m, self.store.segments(meeting_id),
                             self.store.cards(meeting_id))
+        old = m.get("export_path")
+        if old and Path(old) != path and Path(old).parent == path.parent and Path(old).exists():
+            Path(old).unlink()  # title changed since the last export: don't leave the old file behind
         self.store.update_meeting(meeting_id, export_path=str(path))
         return path
+
+    # ---------------------------------------------------- after-meeting actions
+    def request_summary(self, meeting_id: int) -> None:
+        """'Summarize' button: make sure running notes cover the meeting, then summarise."""
+        if self.store.meeting(meeting_id) is None:
+            raise MeetingError("No such meeting.")
+
+        async def run():
+            await self.digest.build(meeting_id, only_missing=True)
+            self.bus.publish({"type": "summary.request", "meeting_id": meeting_id})
+
+        self._spawn(run())
+
+    def request_refine(self, meeting_id: int) -> None:
+        m = self.store.meeting(meeting_id)
+        if m is None:
+            raise MeetingError("No such meeting.")
+        if self.meeting and self.meeting["id"] == meeting_id:
+            raise MeetingError("Stop the meeting first.")
+        self._spawn(self.refiner.refine(meeting_id))
 
     # ------------------------------------------------------- capture thread
     def _on_audio(self, kind: str, samples: np.ndarray) -> None:
@@ -236,9 +296,29 @@ class MeetingManager:
                               "text": ev["text"]})
         elif kind == "final":
             offset = self.offsets.get(source, 0.0)
-            seg = self.store.add_segment(m["id"], source, offset + ev["t0"], offset + ev["t1"], ev["text"])
+            seg = self.store.add_segment(m["id"], source, offset + ev["t0"], offset + ev["t1"], ev["text"],
+                                         turn_start=ev.get("turn", False))
             self.last_segment[source] = seg["id"]
+            self.seq_map[(source, ev.get("seq", -1))] = seg["id"]
             self.bus.publish({"type": "transcript.final", "meeting_id": m["id"], "segment": seg})
+            self.digest.on_final(m["id"], seg["t1"])
+        elif kind == "turn":
+            sid = self.seq_map.get((source, ev["seq"]))
+            if sid is None:
+                return
+            if ev["kind"] == "mark":
+                seg = self.store.set_turn_start(sid)
+                self.bus.publish({"type": "transcript.updated", "meeting_id": m["id"], "segment": seg})
+            elif ev["kind"] == "split":
+                parts = self.store.split_segment(sid, ev["at"], self.offsets.get(source, 0.0) + ev["t"])
+                if parts is None:
+                    return
+                first, second = parts
+                self.seq_map[(source, ev["new_seq"])] = second["id"]
+                if self.last_segment.get(source) == sid:
+                    self.last_segment[source] = second["id"]
+                self.bus.publish({"type": "transcript.split", "meeting_id": m["id"], "segment": first,
+                                  "new": second})
         elif kind == "amend":
             sid = self.last_segment.get(source)
             if sid is not None:
@@ -273,16 +353,11 @@ class MeetingManager:
         m = self.store.meeting(meeting_id)
         if m is None:
             raise MeetingError("No such meeting.")
-        segs = self.store.segments(meeting_id)
-        if segs:
-            horizon = segs[-1]["t1"] - self.cfg.llm.context_minutes * 60
-            segs = [s for s in segs if s["t1"] >= horizon]
-        transcript = "\n".join(f"[{export.ts(s['t0'])}] {LABELS.get(s['source'], s['source'])}: {s['text']}"
-                               for s in segs) or "(nothing transcribed yet)"
+        context = build_context(self.store.segments(meeting_id), self.store.notes(meeting_id), question,
+                                self.cfg.llm.context_minutes)
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": f"Transcript (last {self.cfg.llm.context_minutes:g} minutes):\n\n"
-                                        f"{transcript}\n\n---\nQuestion: {question}"},
+            {"role": "user", "content": f"{context}\n\n---\nQuestion: {question}\n{ANSWER_REMINDER}"},
         ]
         card = self.store.add_card(meeting_id, "qa", "answer", question.strip())
         self.bus.publish({"type": "card.posted", "card": card})

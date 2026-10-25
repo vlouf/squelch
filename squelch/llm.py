@@ -20,10 +20,18 @@ from .config import LLMConfig
 from .store import Store
 
 SYSTEM_PROMPT = (
-    "You are an assistant listening to a live meeting alongside the user. "
-    "Lines marked 'Me' are the user; lines marked 'Them' are other participants. "
-    "Answer concisely from the transcript. If it does not contain the answer, say so."
+    "You help the user follow a live meeting. You get a raw speech-to-text transcript: "
+    "'Me' is the user, 'Them' is everyone else on the call, and the text has recognition errors.\n"
+    "How to answer:\n"
+    "- Give the answer first, in one to three short sentences. At most 60 words.\n"
+    "- Use a short list only if the question asks for several items; at most 5 items of a few words each.\n"
+    "- Plain text. No headings, no bold, no preamble, no restating the question, no closing remarks.\n"
+    "- Use only what the transcript says. If it isn't there, reply: Not discussed so far.\n"
+    "- Mention a time like [12:30] only when it helps find the moment."
 )
+
+# Repeated after the transcript: small local models follow what they read last.
+ANSWER_REMINDER = "Answer in at most 60 words, plain text, answer first."
 
 
 class LLMError(RuntimeError):
@@ -59,24 +67,32 @@ class LLMClient:
         return models[0]
 
     async def stream(self, messages: list[dict], *, meeting_id: int | None, purpose: str,
-                     cloud_allowed: bool) -> AsyncIterator[str]:
+                     cloud_allowed: bool, max_tokens: int | None = None) -> AsyncIterator[str]:
         if self.is_cloud and not cloud_allowed:
             raise LLMError("Cloud LLM is off for this meeting. Allow it in the meeting header, or use Ollama.")
         model = await self._model()
         self.store.log_llm_call(meeting_id, purpose, self.cfg.provider, model,
                                 sum(len(m["content"]) for m in messages))
+        limit = max_tokens or self.cfg.max_tokens
         if self.is_cloud:
-            async for t in self._stream_litellm(model, messages):
+            async for t in self._stream_litellm(model, messages, limit):
                 yield t
         else:
-            async for t in self._stream_ollama(model, messages):
+            async for t in self._stream_ollama(model, messages, limit):
                 yield t
 
-    async def _stream_ollama(self, model: str, messages: list[dict]) -> AsyncIterator[str]:
+    async def complete(self, messages: list[dict], *, meeting_id: int | None, purpose: str,
+                       cloud_allowed: bool, max_tokens: int | None = None) -> str:
+        """Whole answer as one string (for background jobs that don't stream to the page)."""
+        parts = [t async for t in self.stream(messages, meeting_id=meeting_id, purpose=purpose,
+                                              cloud_allowed=cloud_allowed, max_tokens=max_tokens)]
+        return clean("".join(parts))
+
+    async def _stream_ollama(self, model: str, messages: list[dict], max_tokens: int) -> AsyncIterator[str]:
         body = {
             "model": model,
             "messages": messages,
-            "max_tokens": self.cfg.max_tokens,
+            "max_tokens": max_tokens,
             "temperature": self.cfg.temperature,
             "stream": True,
         }
@@ -99,17 +115,26 @@ class LLMClient:
         except httpx.TimeoutException as e:
             raise LLMError("The model took too long to answer.") from e
 
-    async def _stream_litellm(self, model: str, messages: list[dict]) -> AsyncIterator[str]:
+    async def _stream_litellm(self, model: str, messages: list[dict], max_tokens: int) -> AsyncIterator[str]:
         try:
             import litellm
         except ImportError as e:
             raise LLMError("Cloud support is not installed: pip install 'squelch[cloud]'") from e
         try:
             resp = await litellm.acompletion(model=model, messages=messages, stream=True,
-                                             max_tokens=self.cfg.max_tokens, temperature=self.cfg.temperature)
+                                             max_tokens=max_tokens, temperature=self.cfg.temperature)
             async for chunk in resp:
                 delta = chunk.choices[0].delta.content
                 if delta:
                     yield delta
         except Exception as e:
             raise LLMError(f"{type(e).__name__}: {e}") from e
+
+
+def clean(text: str) -> str:
+    """Strip what small models add despite instructions: <think> blocks, markdown bold, outer quotes."""
+    import re
+
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+    text = text.replace("**", "")
+    return text.strip().strip('"').strip()
