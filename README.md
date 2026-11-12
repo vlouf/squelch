@@ -36,7 +36,7 @@ machine by default.
 | Platform | Capture | Notes |
 | --- | --- | --- |
 | Windows 10/11 | WASAPI (PyAudioWPatch): loopback + mic | |
-| Linux | PipeWire/PulseAudio via `parec` | needs `pulseaudio-utils` (`sudo dnf install pulseaudio-utils`) |
+| Linux | PipeWire/PulseAudio via `parec` | needs `pulseaudio-utils` (`sudo dnf install pulseaudio-utils`); on PipeWire the mic goes through its WebRTC echo canceller so speaker sound doesn't show up as "Me" |
 | macOS | not yet | |
 
 ## Install

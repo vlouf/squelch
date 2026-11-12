@@ -37,6 +37,7 @@ class AudioConfig:
     system_device: str = ""
     capture_mic: bool = True
     capture_system: bool = True
+    echo_cancel: bool = True  # Linux: remove the speakers' sound from the mic (PipeWire WebRTC AEC)
     save_audio: bool = True  # Ogg/Opus per stream, for the after-meeting pass
 
 

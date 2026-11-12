@@ -181,7 +181,8 @@ class MeetingManager:
                               start=f.get("start", 0.0) if main else 0.0,
                               duration=f.get("duration") if main else None)
         device = self.cfg.audio.mic_device if kind == "mic" else self.cfg.audio.system_device
-        return make_source(kind, device, self._on_audio)
+        return make_source(kind, device, self._on_audio, echo_cancel=self.cfg.audio.echo_cancel,
+                           reference=self.cfg.audio.system_device)
 
     async def _stop_when_file_ends(self, src: FileSource) -> None:
         meeting_id = self.meeting["id"] if self.meeting else None

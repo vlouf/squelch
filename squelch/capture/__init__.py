@@ -24,8 +24,9 @@ def list_devices() -> list[dict]:
         return []
 
 
-def make_source(kind: str, device: str, on_audio: AudioCallback) -> AudioSource:
-    """kind: "mic" or "system"."""
+def make_source(kind: str, device: str, on_audio: AudioCallback,
+                echo_cancel: bool = False, reference: str = "") -> AudioSource:
+    """kind: "mic" or "system". echo_cancel/reference (the system device): Linux mic only."""
     if sys.platform == "win32":
         from .windows import WasapiSource
 
@@ -33,7 +34,8 @@ def make_source(kind: str, device: str, on_audio: AudioCallback) -> AudioSource:
     if sys.platform.startswith("linux"):
         from .linux import ParecSource
 
-        return ParecSource(kind, device, on_audio, monitor=(kind == "system"))
+        return ParecSource(kind, device, on_audio, monitor=(kind == "system"),
+                           echo_cancel=echo_cancel, reference=reference)
     raise NotImplementedError(f"Audio capture is not implemented for {sys.platform} yet")
 
 

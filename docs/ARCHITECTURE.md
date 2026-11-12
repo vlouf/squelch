@@ -16,7 +16,7 @@ system ┘   (threads)   (Nemotron,          ├── event bus ──> WebSock
 
 | Module | Role |
 | --- | --- |
-| `capture/` | `AudioSource` per stream, 16 kHz mono float32. `windows.py` (WASAPI loopback + mic), `linux.py` (`parec`), `file.py` (dev/tests). The base class fills device gaps with silence so both streams keep the wall clock. |
+| `capture/` | `AudioSource` per stream, 16 kHz mono float32. `windows.py` (WASAPI loopback + mic), `linux.py` (`parec`; mic through PipeWire's WebRTC echo canceller, hosted by `pw-cli`), `file.py` (dev/tests). The base class fills device gaps with silence so both streams keep the wall clock. |
 | `asr/segmenter.py` | One continuous recogniser stream per source, never reset (resets drop words). Segments end after `pause` seconds without new tokens, or at a word boundary after `max_segment`. |
 | `asr/speaker.py` | Speaker-change detection on the Them stream (not identification): TitaNet-small voice embeddings over 2 s windows every 0.5 s vs. a slow centroid; 3 low windows in a row = change. Snapped to the widest word gap nearby by the segmenter. On a 32-min podcast: 89% of changes found, median error ~0.5 s, ~6 in 10 breaks real. |
 | `asr/engine.py` | Worker process (spawn) holding the model; queues in/out; drains backlogs in bulk. |
