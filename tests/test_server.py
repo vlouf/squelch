@@ -91,3 +91,10 @@ def test_meeting_edit_and_export(client):
 
 def test_stop_without_meeting_is_409(client):
     assert client.post("/api/meetings/current/stop", headers=H).status_code == 409
+
+
+def test_cancel_refine_with_nothing_running(client):
+    m = client.mgr.store.create_meeting("Sync", "en", False)
+    r = client.post(f"/api/meetings/{m['id']}/refine/cancel", headers=H)
+    assert r.status_code == 200 and r.json() == {"cancelled": False}
+    assert client.post(f"/api/meetings/{m['id']}/refine/cancel").status_code == 401

@@ -35,6 +35,14 @@ MODEL = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
 SR = 16000
 
 
+class Cancelled(Exception):
+    """The user cancelled the re-transcription; `changed` lines were already improved."""
+
+    def __init__(self, changed: int = 0):
+        super().__init__("cancelled")
+        self.changed = changed
+
+
 def _norm(w: str) -> str:
     return re.sub(r"[^\w']", "", w.lower())
 
@@ -93,6 +101,19 @@ class Refiner:
         self._rec = None
         self._lock = asyncio.Lock()
         self.running: int | None = None
+        self._pending: set[int] = set()    # meetings queued or running
+        self._cancel: set[int] = set()     # meetings the user asked to stop
+
+    def cancel(self, meeting_id: int) -> bool:
+        """Ask a queued or running re-transcription to stop. Lines already improved are kept."""
+        if meeting_id in self._pending:
+            self._cancel.add(meeting_id)
+            return True
+        return False
+
+    def _check(self, meeting_id: int, changed: int = 0) -> None:
+        if meeting_id in self._cancel:
+            raise Cancelled(changed)
 
     def _status(self, meeting_id: int, state: str, **kw) -> None:
         self.m.bus.publish_threadsafe({"type": "refine.status", "meeting_id": meeting_id, "state": state, **kw})
@@ -106,13 +127,18 @@ class Refiner:
         last = [-1]
 
         def hook(blocks: int, size: int, total: int) -> None:
+            self._check(meeting_id)
             if total > 0:
                 pct = min(100, blocks * size * 100 // total)
                 if pct // 5 != last[0]:
                     last[0] = pct // 5
                     self._status(meeting_id, "downloading", progress=pct / 100)
 
-        urllib.request.urlretrieve(f"{RELEASE_URL}/{MODEL}.tar.bz2", part, reporthook=hook)
+        try:
+            urllib.request.urlretrieve(f"{RELEASE_URL}/{MODEL}.tar.bz2", part, reporthook=hook)
+        except Cancelled:
+            part.unlink(missing_ok=True)
+            raise
         with tarfile.open(part, "r:bz2") as tar:
             tar.extractall(d.parent, filter="data")
         part.unlink()
@@ -131,19 +157,30 @@ class Refiner:
 
     async def refine(self, meeting_id: int) -> int:
         """Re-transcribe a finished meeting. Returns the number of lines changed."""
-        async with self._lock:
-            self.running = meeting_id
-            try:
-                changed = await asyncio.to_thread(self._run, meeting_id)
-            except Exception as e:
-                log.exception("re-transcription failed")
-                self._status(meeting_id, "error", error=str(e))
-                return 0
-            finally:
-                self.running = None
-            self.m.bus.publish({"type": "refine.status", "meeting_id": meeting_id, "state": "done",
-                                "changed": changed})
-            return changed
+        self._cancel.discard(meeting_id)
+        self._pending.add(meeting_id)
+        try:
+            async with self._lock:
+                self.running = meeting_id
+                try:
+                    self._check(meeting_id)  # cancelled while waiting for an earlier job
+                    changed = await asyncio.to_thread(self._run, meeting_id)
+                except Cancelled as c:
+                    self.m.bus.publish({"type": "refine.status", "meeting_id": meeting_id,
+                                        "state": "cancelled", "changed": c.changed})
+                    return c.changed
+                except Exception as e:
+                    log.exception("re-transcription failed")
+                    self._status(meeting_id, "error", error=str(e))
+                    return 0
+                finally:
+                    self.running = None
+        finally:
+            self._pending.discard(meeting_id)
+            self._cancel.discard(meeting_id)
+        self.m.bus.publish({"type": "refine.status", "meeting_id": meeting_id, "state": "done",
+                            "changed": changed})
+        return changed
 
     def _run(self, meeting_id: int) -> int:
         import soundfile as sf
@@ -165,6 +202,11 @@ class Refiner:
             f = sf.SoundFile(str(path))
             sr = f.samplerate
             for ch in chunks:
+                try:
+                    self._check(meeting_id, changed)
+                except Cancelled:
+                    f.close()
+                    raise
                 a = max(0.0, ch[0]["t0"] - 0.4)
                 b = ch[-1]["t1"] + 0.8
                 x = _read_span(f, int(a * sr), int(b * sr))

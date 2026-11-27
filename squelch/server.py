@@ -171,6 +171,10 @@ def create_app(manager: MeetingManager, bus: EventBus, token: str, port: int) ->
             err(e, 409)
         return {"ok": True}
 
+    @app.post("/api/meetings/{meeting_id}/refine/cancel")
+    async def cancel_refine(meeting_id: int):
+        return {"cancelled": manager.cancel_refine(meeting_id)}
+
     @app.get("/api/meetings/{meeting_id}/export")
     async def get_export(meeting_id: int):
         m = store.meeting(meeting_id)

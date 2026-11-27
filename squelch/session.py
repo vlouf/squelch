@@ -81,7 +81,7 @@ class MeetingManager:
         t = ev.get("type")
         if t == "card.updated" and ev.get("done") and ev["card"].get("type") == "summary":
             self.export(ev["card"]["meeting_id"])
-        elif t == "refine.status" and ev.get("state") == "done":
+        elif t == "refine.status" and ev.get("state") in ("done", "cancelled"):
             self.export(ev["meeting_id"])
 
     async def _after_meeting(self, meeting_id: int) -> None:
@@ -256,6 +256,10 @@ class MeetingManager:
         if self.meeting and self.meeting["id"] == meeting_id:
             raise MeetingError("Stop the meeting first.")
         self._spawn(self.refiner.refine(meeting_id))
+
+    def cancel_refine(self, meeting_id: int) -> bool:
+        """'Cancel' on Improve transcript: stop after the current stretch; improved lines stay."""
+        return self.refiner.cancel(meeting_id)
 
     # ------------------------------------------------------- capture thread
     def _on_audio(self, kind: str, samples: np.ndarray) -> None:

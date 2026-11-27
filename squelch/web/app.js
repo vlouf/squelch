@@ -396,8 +396,35 @@
     updateViewingBar();
   }
 
+  // "New meeting": empty the screen so the next recording starts from a blank page.
+  // Nothing is deleted; the meeting that was on screen stays in Meetings. Not offered
+  // while recording.
+  function clearView() {
+    if (S.editing) document.activeElement.blur();  // saves a line being corrected
+    S.view = null;
+    S.segs = [];
+    S.partials = { mic: "", system: "" };
+    resetCards();
+    $("segments").textContent = "";
+    $("partials").textContent = "";
+    $("empty").hidden = false;
+    $("title").value = "";
+    $("notes").value = "";
+    $("notes").disabled = true;
+    $("notes-state").textContent = "";
+    $("question").value = "";
+    $("question").disabled = true;
+    $("ask").querySelector("button").disabled = true;
+    $("jump").hidden = true;
+    S.follow = true;
+    updateViewingBar();
+    $("title").focus();
+  }
+  $("new-meeting").onclick = () => { if (!S.live) clearView(); };
+
   function updateViewingBar() {
     const past = S.view && !isViewingLive();
+    $("new-meeting").hidden = !S.view || !!S.live;
     if (!S.view) { $("viewing").hidden = true; return; }
     const d = new Date(S.view.started_at);
     const mins = S.segs.length ? Math.max(1, Math.round(S.segs[S.segs.length - 1].t1 / 60)) : 0;
@@ -406,7 +433,7 @@
         (mins ? `, ${mins} min` : "")
       : "Live meeting";
     if (S.summarizing !== S.view.id) setBusy("summarize", null);
-    if (past && S.refining !== S.view.id) setBusy("refine", null);
+    if (past && S.refining !== S.view.id) { setBusy("refine", null); setCancelVisible(false); }
     $("export").hidden = !past;
     $("summarize").hidden = !past;
     $("refine").hidden = !past;
@@ -463,18 +490,28 @@
     b.style.setProperty("--p", busy && progress != null ? String(progress) : "0");
   }
 
+  function setCancelVisible(on) {
+    const b = $("refine-cancel");
+    b.hidden = !on;
+    if (!on) { b.disabled = false; b.querySelector(".label").textContent = "Cancel"; }
+  }
+
   function setRefineStatus(ev) {
     S.refining = ["downloading", "loading", "running"].includes(ev.state) ? ev.meeting_id : null;
+    if (!S.refining && S.cancelling === ev.meeting_id) S.cancelling = null;
     const box = $("status");
     const here = S.view && S.view.id === ev.meeting_id;
     const name = here ? "this meeting" : "the last meeting";
     if (here) {
       const pct = Math.round((ev.progress || 0) * 100);
-      if (ev.state === "downloading") setBusy("refine", `Downloading model ${pct}%`, ev.progress);
+      setCancelVisible(!!S.refining);
+      if (S.cancelling === ev.meeting_id) { /* keep "Cancelling…" until the job stops */ }
+      else if (ev.state === "downloading") setBusy("refine", `Downloading model ${pct}%`, ev.progress);
       else if (ev.state === "loading") setBusy("refine", "Loading model…", null);
       else if (ev.state === "running") setBusy("refine", `Improving… ${pct}%`, ev.progress);
       else setBusy("refine", null);
       if (ev.state === "done") toast(`Transcript improved: ${ev.changed} lines updated.`);
+      if (ev.state === "cancelled") toast(cancelledMessage("this meeting", ev.changed));
       if (ev.state === "error") toast(`Could not improve the transcript: ${ev.error}`);
       if (!box.classList.contains("error")) box.hidden = true;
       return;
@@ -484,11 +521,16 @@
     else if (ev.state === "loading") text = "Loading the re-transcription model…";
     else if (ev.state === "running") text = `Improving the transcript of ${name}: ${Math.round(ev.progress * 100)}%`;
     else if (ev.state === "done") toast(`Transcript of ${name} improved: ${ev.changed} lines updated.`);
+    else if (ev.state === "cancelled") toast(cancelledMessage(name, ev.changed));
     else if (ev.state === "error") toast(`Could not improve the transcript: ${ev.error}`);
     box.classList.remove("error");
     box.textContent = text;
     box.hidden = !text;
   }
+
+  const cancelledMessage = (name, n) =>
+    n ? `Cancelled. ${n} line${n === 1 ? "" : "s"} of ${name} had already been improved and were kept.`
+      : `Cancelled. The transcript of ${name} is unchanged.`;
 
   function setAsrStatus(st) {
     const box = $("status");
@@ -687,7 +729,24 @@
   $("refine").onclick = () => {
     if (!S.view) return;
     setBusy("refine", "Starting…", null);
-    api("POST", `/api/meetings/${S.view.id}/refine`).catch((e) => { setBusy("refine", null); fail(e); });
+    setCancelVisible(true);
+    api("POST", `/api/meetings/${S.view.id}/refine`)
+      .catch((e) => { setBusy("refine", null); setCancelVisible(false); fail(e); });
+  };
+  $("refine-cancel").onclick = () => {
+    if (!S.view) return;
+    const id = S.view.id;
+    S.cancelling = id;
+    $("refine-cancel").disabled = true;
+    $("refine-cancel").querySelector(".label").textContent = "Cancelling…";
+    setBusy("refine", "Cancelling…", null);
+    api("POST", `/api/meetings/${id}/refine/cancel`).then(({ cancelled }) => {
+      if (!cancelled) {  // it finished a moment ago; the done message is already on its way or shown
+        S.cancelling = null;
+        setBusy("refine", null);
+        setCancelVisible(false);
+      }
+    }).catch((e) => { S.cancelling = null; setBusy("refine", null); setCancelVisible(false); fail(e); });
   };
   $("back-live").onclick = () => S.live && view(S.live.id).catch(fail);
 

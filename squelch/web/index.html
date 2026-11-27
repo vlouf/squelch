@@ -23,6 +23,7 @@
           <option value="fr">Français</option>
         </select>
       </label>
+      <button id="new-meeting" type="button" class="ghost" hidden title="Clear the screen and get ready for a new meeting. The meeting on screen stays saved in Meetings.">New meeting</button>
       <button id="start" class="primary" type="button">Start recording</button>
     </div>
 
@@ -63,6 +64,10 @@
           <button id="refine" type="button" class="action" title="Re-transcribe the saved audio with a larger model; your edits are kept">
             <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7 1.5l1.3 3.4L11.7 6.2 8.3 7.5 7 10.9 5.7 7.5 2.3 6.2l3.4-1.3zM12.5 9.5l.6 1.4 1.4.6-1.4.6-.6 1.4-.6-1.4-1.4-.6 1.4-.6z" fill="currentColor"/></svg>
             <span class="label">Improve transcript</span>
+          </button>
+          <button id="refine-cancel" type="button" class="action" hidden title="Stop improving the transcript. Lines already improved are kept.">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            <span class="label">Cancel</span>
           </button>
         </div>
       </div>

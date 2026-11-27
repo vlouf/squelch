@@ -136,3 +136,31 @@ async def _alert_flow(tmp_path):
     assert cards[0]["refs"] == [seg["id"]]       # linked to the committed line
     assert cards[0]["title"] == "“Valentin” mentioned at 00:12"  # as typed, with the time
     store.close()
+
+
+def test_refine_cancel_keeps_progress_and_reports():
+    import asyncio
+    from types import SimpleNamespace
+
+    from squelch.refine import Refiner
+
+    events: list[dict] = []
+    m = SimpleNamespace(bus=SimpleNamespace(publish=events.append, publish_threadsafe=events.append))
+    r = Refiner(m)
+
+    def fake_run(meeting_id):
+        r._check(meeting_id, 0)           # not cancelled yet: carries on
+        assert r.cancel(meeting_id)       # the user presses Cancel
+        r._check(meeting_id, 3)           # the next stretch notices, with 3 lines already improved
+        return 99                         # never reached
+
+    r._run = fake_run
+    assert asyncio.run(r.refine(7)) == 3
+    assert events[-1] == {"type": "refine.status", "meeting_id": 7, "state": "cancelled", "changed": 3}
+    assert not r._pending and not r._cancel
+    assert r.cancel(7) is False           # nothing left to cancel
+
+    # A fresh run after a cancel is not affected by the old request.
+    r._run = lambda meeting_id: 5
+    assert asyncio.run(r.refine(7)) == 5
+    assert events[-1]["state"] == "done"
